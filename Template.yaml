@@ -1,0 +1,262 @@
+
+AWSTemplateFormatVersion: '2010-09-09'
+
+Description: Library Book and Equipment Reservation API
+
+Parameters:
+  NamePrefix:
+    Type: String
+    Default: library-reservation-1234567
+
+Resources:
+
+  # DynamoDB
+  ReservationTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${NamePrefix}-table'
+      AttributeDefinitions:
+        - AttributeName: itemID
+          AttributeType: S
+      KeySchema:
+        - AttributeName: itemID
+          KeyType: HASH
+      BillingMode: PAY_PER_REQUEST
+
+  # Lambda
+  ReservationFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${NamePrefix}-function'
+      Runtime: nodejs22.x
+      Handler: index.handler
+      Role: !Sub 'arn:aws:iam::${AWS::AccountId}:role/LabRole'
+      Timeout: 10
+
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref ReservationTable
+
+      Code:
+        ZipFile: |
+          const { DynamoDBClient } = require("@aws-sdk/client-dynamodb");
+          const {
+            DynamoDBDocumentClient,
+            PutCommand,
+            GetCommand,
+            UpdateCommand,
+            DeleteCommand
+          } = require("@aws-sdk/lib-dynamodb");
+
+          const dynamo = DynamoDBDocumentClient.from(
+            new DynamoDBClient({})
+          );
+
+          const tableName = process.env.TABLE_NAME;
+
+          exports.handler = async (event) => {
+            try {
+              const method = event.requestContext.http.method;
+
+              // CREATE RESERVATION
+              if (method === "POST") {
+                const body = JSON.parse(event.body);
+
+                await dynamo.send(new PutCommand({
+                  TableName: tableName,
+                  Item: {
+                    itemID: body.itemID,
+                    ItemName: body.ItemName,
+                    itemAmount: body.itemAmount,
+                    userName: body.userName
+                  }
+                }));
+
+                return {
+                  statusCode: 200,
+                  body: JSON.stringify({
+                    message: "Reservation successful",
+                    itemID: body.itemID
+                  })
+                };
+              }
+
+              // GET RESERVATION
+              if (method === "GET") {
+                const itemID = event.pathParameters.itemID;
+
+                const result = await dynamo.send(new GetCommand({
+                  TableName: tableName,
+                  Key: {
+                    itemID: itemID
+                  }
+                }));
+
+                if (!result.Item) {
+                  return {
+                    statusCode: 404,
+                    body: JSON.stringify({
+                      message: "Reservation not found"
+                    })
+                  };
+                }
+
+                return {
+                  statusCode: 200,
+                  body: JSON.stringify(result.Item)
+                };
+              }
+
+              // UPDATE RESERVATION
+              if (method === "PUT") {
+                const itemID = event.pathParameters.itemID;
+                const body = JSON.parse(event.body);
+
+                await dynamo.send(new UpdateCommand({
+                  TableName: tableName,
+                  Key: {
+                    itemID: itemID
+                  },
+                  UpdateExpression:
+                    "SET ItemName = :name, itemAmount = :amount, userName = :user",
+                  ExpressionAttributeValues: {
+                    ":name": body.ItemName,
+                    ":amount": body.itemAmount,
+                    ":user": body.userName
+                  },
+                  ConditionExpression: "attribute_exists(itemID)"
+                }));
+
+                return {
+                  statusCode: 200,
+                  body: JSON.stringify({
+                    message: "Reservation updated",
+                    itemID: itemID
+                  })
+                };
+              }
+
+              // DELETE RESERVATION
+              if (method === "DELETE") {
+                const itemID = event.pathParameters.itemID;
+
+                await dynamo.send(new DeleteCommand({
+                  TableName: tableName,
+                  Key: {
+                    itemID: itemID
+                  },
+                  ConditionExpression: "attribute_exists(itemID)"
+                }));
+
+                return {
+                  statusCode: 200,
+                  body: JSON.stringify({
+                    message: "Reservation deleted",
+                    itemID: itemID
+                  })
+                };
+              }
+
+              return {
+                statusCode: 400,
+                body: JSON.stringify({
+                  message: "Invalid request"
+                })
+              };
+
+            } catch (err) {
+              return {
+                statusCode: 500,
+                body: JSON.stringify({
+                  message: err.message
+                })
+              };
+            }
+          };
+
+  # API Gateway HTTP APi 
+    ReservationApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub '${NamePrefix}-api'
+      ProtocolType: HTTP
+
+  # Connect API gateway to Lambda
+  ApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref ReservationApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt ReservationFunction.Arn
+      IntegrationMethod: POST
+      PayloadFormatVersion: '2.0'
+
+  # route - create
+  CreateReservationRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref ReservationApi
+      RouteKey: 'POST /reserve'
+      Target: !Sub 'integrations/${ApiIntegration}'
+
+  # route - retrieve
+  GetReservationRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref ReservationApi
+      RouteKey: 'GET /reserve/{itemID}'
+      Target: !Sub 'integrations/${ApiIntegration}'
+
+  # route - update
+  UpdateReservationRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref ReservationApi
+      RouteKey: 'PUT /reserve/{itemID}'
+      Target: !Sub 'integrations/${ApiIntegration}'
+
+  # route - delete
+  DeleteReservationRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref ReservationApi
+      RouteKey: 'DELETE /reserve/{itemID}'
+      Target: !Sub 'integrations/${ApiIntegration}'
+
+  # API stage
+  ApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref ReservationApi
+      StageName: '$default'
+      AutoDeploy: true
+
+  # API Gateway to invoke lambda function
+  LambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ReservationFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ReservationApi}/*/*'
+
+  # CloudWatch logs
+  ReservationLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${NamePrefix}-function'
+      RetentionInDays: 7
+
+Outputs:
+  ApiUrl:
+    Description: Reservation API URL
+    Value: !Sub '${ReservationApi.ApiEndpoint}/reserve'
+
+  TableName:
+    Description: DynamoDB table name
+    Value: !Ref ReservationTable
+
+  FunctionName:
+    Description: Lambda function name
+    Value: !Ref ReservationFunction
+
